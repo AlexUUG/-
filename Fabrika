@@ -1,0 +1,2233 @@
+<?php
+/**
+ * Plugin Name: Sew ERP (Stable)
+ * Description: Сырьё + Цвета + Склад + Приход/Списание + Журнал + BOM + Производство + Склад ГП
+ * Version: 1.3.1-fixed
+ * Author: Sew ERP Team
+ * Text Domain: sew-erp
+ */
+
+if (!defined('ABSPATH')) exit;
+
+class SewERP {
+  const CAP_MANAGER = 'manage_options';
+  const CAP_VIEWER  = 'edit_posts';
+  const PER_PAGE    = 50;
+
+  public static function init() {
+    register_activation_hook(__FILE__, [__CLASS__, 'activate']);
+
+    add_action('admin_menu', [__CLASS__, 'menu']);
+    add_action('admin_init', [__CLASS__, 'handle_export']);
+
+    // AJAX
+    add_action('wp_ajax_check_product_colors', [__CLASS__, 'ajax_check_product_colors']);
+    add_action('wp_ajax_sew_change_production_status', [__CLASS__, 'ajax_change_production_status']);
+    add_action('wp_ajax_sew_get_production_table', [__CLASS__, 'ajax_get_production_table']);
+  }
+
+  /* =========================
+   * ACTIVATE / MIGRATIONS
+   * ========================= */
+  public static function activate() {
+    global $wpdb;
+    require_once ABSPATH . 'wp-admin/includes/upgrade.php';
+    $cc = $wpdb->get_charset_collate();
+
+    $materials  = $wpdb->prefix.'sew_materials';
+    $colors     = $wpdb->prefix.'sew_colors';
+    $moves      = $wpdb->prefix.'sew_stock_moves';
+    $products   = $wpdb->prefix.'sew_products';
+    $bom        = $wpdb->prefix.'sew_bom';
+    $audit_log  = $wpdb->prefix.'sew_audit_log';
+    $production = $wpdb->prefix.'sew_production';
+    $fg_stock   = $wpdb->prefix.'sew_fg_stock';
+
+    // Сырьё
+    dbDelta("CREATE TABLE $materials (
+      id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+      name VARCHAR(255) NOT NULL,
+      unit VARCHAR(10) NOT NULL DEFAULT 'м',
+      price DECIMAL(12,2) NOT NULL DEFAULT 0,
+      has_color TINYINT(1) NOT NULL DEFAULT 0,
+      created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      PRIMARY KEY (id),
+      UNIQUE KEY uniq_name (name),
+      KEY name (name)
+    ) $cc;");
+
+    // Цвета
+    dbDelta("CREATE TABLE $colors (
+      id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+      name VARCHAR(100) NOT NULL,
+      created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      PRIMARY KEY (id),
+      UNIQUE KEY uniq_name (name),
+      KEY name (name)
+    ) $cc;");
+
+    // Движения сырья
+    dbDelta("CREATE TABLE $moves (
+      id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+      material_id BIGINT UNSIGNED NOT NULL,
+      color_id BIGINT UNSIGNED NULL,
+      move_type VARCHAR(10) NOT NULL,
+      qty DECIMAL(12,3) NOT NULL DEFAULT 0,
+      price DECIMAL(12,2) NULL,
+      note VARCHAR(255) NULL,
+      created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      PRIMARY KEY (id),
+      KEY material_id (material_id),
+      KEY color_id (color_id),
+      KEY move_type (move_type),
+      KEY created_at (created_at),
+      INDEX idx_material_color (material_id, color_id),
+      INDEX idx_move_type_date (move_type, created_at)
+    ) $cc;");
+
+    // Изделия
+    dbDelta("CREATE TABLE $products (
+      id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+      sku VARCHAR(50) NOT NULL,
+      name VARCHAR(255) NOT NULL,
+      category VARCHAR(50) NULL,
+      created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      PRIMARY KEY (id),
+      UNIQUE KEY uniq_sku (sku),
+      KEY name (name),
+      KEY category (category)
+    ) $cc;");
+
+    // BOM
+    dbDelta("CREATE TABLE $bom (
+      id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+      product_id BIGINT UNSIGNED NOT NULL,
+      material_id BIGINT UNSIGNED NOT NULL,
+      qty_per_unit DECIMAL(12,3) NOT NULL DEFAULT 0,
+      created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      PRIMARY KEY (id),
+      UNIQUE KEY uniq_prod_mat (product_id, material_id),
+      KEY product_id (product_id),
+      KEY material_id (material_id)
+    ) $cc;");
+
+    // Производство
+    dbDelta("CREATE TABLE $production (
+      id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+      order_number VARCHAR(50) NOT NULL,
+      product_id BIGINT UNSIGNED NOT NULL,
+      color_id BIGINT UNSIGNED NULL,
+      qty DECIMAL(10,2) NOT NULL DEFAULT 0,
+      status ENUM('draft','cutting','sewing','packing','completed','cancelled') NOT NULL DEFAULT 'draft',
+      notes TEXT NULL,
+      user_id BIGINT UNSIGNED NOT NULL,
+      created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+      PRIMARY KEY (id),
+      UNIQUE KEY uniq_order_number (order_number),
+      KEY product_id (product_id),
+      KEY status (status),
+      KEY created_at (created_at)
+    ) $cc;");
+
+    // Склад ГП (движения)
+    dbDelta("CREATE TABLE $fg_stock (
+      id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+      product_id BIGINT UNSIGNED NOT NULL,
+      color_id BIGINT UNSIGNED NULL,
+      move_type ENUM('production','sale','adjustment') NOT NULL,
+      qty DECIMAL(10,2) NOT NULL DEFAULT 0,
+      reference VARCHAR(100) NULL,
+      notes TEXT NULL,
+      user_id BIGINT UNSIGNED NOT NULL,
+      created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      PRIMARY KEY (id),
+      KEY product_id (product_id),
+      KEY color_id (color_id),
+      KEY move_type (move_type),
+      KEY created_at (created_at)
+    ) $cc;");
+
+    // Audit
+    dbDelta("CREATE TABLE $audit_log (
+      id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+      user_id BIGINT UNSIGNED NOT NULL,
+      action VARCHAR(50) NOT NULL,
+      details TEXT NULL,
+      ip VARCHAR(45) NULL,
+      created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      PRIMARY KEY (id),
+      KEY user_id (user_id),
+      KEY action (action),
+      KEY created_at (created_at)
+    ) $cc;");
+  }
+
+  /* =========================
+   * UI HELPERS
+   * ========================= */
+  private static function styles() { ?>
+    <style>
+      .sew-wrap{max-width:1400px;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif}
+      .sew-header{background:linear-gradient(135deg,#667eea,#764ba2);color:#fff;padding:24px;border-radius:12px;margin:20px 0}
+      .sew-header h1{margin:0 0 6px;font-size:24px}
+      .sew-muted{color:#e8eafc;opacity:.95;font-size:13px}
+      .sew-card{background:#fff;border-radius:12px;box-shadow:0 2px 8px rgba(0,0,0,.08);padding:18px;margin:0 0 16px}
+      .sew-card-title{font-weight:800;margin:0 0 12px;font-size:16px;color:#0f172a}
+      .sew-form{background:#f8fafc;border-radius:10px;padding:14px}
+      .sew-row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+      .sew-row input,.sew-row select{padding:10px 12px;border-radius:8px;border:2px solid #e2e8f0;min-width:200px}
+      .sew-row input:focus,.sew-row select:focus{outline:none;border-color:#667eea}
+      .sew-btn{background:#667eea;color:#fff;border:none;padding:10px 16px;border-radius:8px;font-weight:800;cursor:pointer;text-decoration:none;display:inline-block}
+      .sew-btn:hover{filter:brightness(.95)}
+      .sew-btn-danger{background:#ef4444}
+      .sew-btn-small{padding:7px 12px;font-size:12px;border-radius:8px}
+      .sew-btn-success{background:#10b981}
+      .sew-btn-warning{background:#f59e0b}
+      .sew-table{width:100%;border-collapse:collapse}
+      .sew-table th,.sew-table td{padding:10px;border-bottom:1px solid #e5e7eb;text-align:left;vertical-align:top}
+      .sew-table th{background:#f8fafc;color:#475569;font-size:13px}
+      .sew-badge{display:inline-block;padding:4px 10px;border-radius:999px;font-weight:800;font-size:12px}
+      .sew-badge-success{background:#d1fae5;color:#065f46}
+      .sew-badge-warning{background:#fef3c7;color:#92400e}
+      .sew-badge-info{background:#dbeafe;color:#1e40af}
+      .sew-badge-danger{background:#fee2e2;color:#991b1b}
+      .sew-badge-secondary{background:#f1f5f9;color:#475569}
+      .sew-pagination{display:flex;gap:8px;margin:20px 0;justify-content:center}
+      .sew-pagination .page-numbers{padding:8px 12px;border:1px solid #e2e8f0;border-radius:6px;text-decoration:none}
+      .sew-pagination .current{background:#667eea;color:#fff;border-color:#667eea}
+      .notice{margin:10px 0}
+      @media(max-width:900px){.sew-row{flex-direction:column;align-items:stretch}.sew-row input,.sew-row select{min-width:unset;width:100%}}
+    </style>
+  <?php }
+
+  private static function must_cap($cap) {
+    if (!current_user_can($cap)) wp_die('Недостаточно прав.');
+  }
+
+  private static function ok($t){ echo '<div class="notice notice-success"><p>'.esc_html($t).'</p></div>'; }
+  private static function err($t){ echo '<div class="notice notice-error"><p>'.esc_html($t).'</p></div>'; }
+
+  private static function fqty($n){
+    $s = str_replace(',', '.', (string)$n);
+    $s = preg_replace('/[^0-9.\-]/', '', $s);
+    return (float)$s;
+  }
+
+  /* =========================
+   * AUDIT LOG
+   * ========================= */
+  private static function log_action($action, $details = []) {
+    global $wpdb;
+    $wpdb->insert($wpdb->prefix.'sew_audit_log', [
+      'user_id'   => get_current_user_id(),
+      'action'    => sanitize_key($action),
+      'details'   => wp_json_encode($details, JSON_UNESCAPED_UNICODE),
+      'ip'        => $_SERVER['REMOTE_ADDR'] ?? '',
+      'created_at'=> current_time('mysql')
+    ]);
+  }
+
+  /* =========================
+   * MENU
+   * ========================= */
+  public static function menu() {
+    add_menu_page('Sew ERP','Sew ERP', self::CAP_VIEWER, 'sew-erp', [__CLASS__, 'page_materials'], 'dashicons-clipboard', 3);
+
+    add_submenu_page('sew-erp', 'Сырьё', 'Сырьё', self::CAP_MANAGER, 'sew-erp', [__CLASS__, 'page_materials']);
+    add_submenu_page('sew-erp', 'Цвета', 'Цвета', self::CAP_MANAGER, 'sew-erp-colors', [__CLASS__, 'page_colors']);
+    add_submenu_page('sew-erp', 'Склад сырья', 'Склад сырья', self::CAP_VIEWER, 'sew-erp-stock', [__CLASS__, 'page_stock']);
+    add_submenu_page('sew-erp', 'Приход', 'Приход', self::CAP_MANAGER, 'sew-erp-in', [__CLASS__, 'page_in']);
+    add_submenu_page('sew-erp', 'Списание', 'Списание', self::CAP_MANAGER, 'sew-erp-out', [__CLASS__, 'page_out']);
+
+    add_submenu_page('sew-erp', 'Изделия', 'Изделия', self::CAP_MANAGER, 'sew-erp-products', [__CLASS__, 'page_products']);
+    add_submenu_page('sew-erp', 'Карта изделий', 'Карта изделий', self::CAP_MANAGER, 'sew-erp-bom', [__CLASS__, 'page_bom']);
+    add_submenu_page('sew-erp', 'Производство', 'Производство', self::CAP_MANAGER, 'sew-erp-production', [__CLASS__, 'page_production']);
+    add_submenu_page('sew-erp', 'Склад ГП', 'Склад ГП', self::CAP_VIEWER, 'sew-erp-fg-stock', [__CLASS__, 'page_fg_stock']);
+
+    add_submenu_page('sew-erp', 'Журнал', 'Журнал', self::CAP_VIEWER, 'sew-erp-ledger', [__CLASS__, 'page_ledger']);
+  }
+
+  /* =========================
+   * DATA HELPERS (PUBLIC where needed by AJAX)
+   * ========================= */
+  public static function get_materials() {
+    global $wpdb;
+    return $wpdb->get_results("SELECT * FROM {$wpdb->prefix}sew_materials ORDER BY name ASC");
+  }
+
+  public static function get_colors() {
+    global $wpdb;
+    return $wpdb->get_results("SELECT * FROM {$wpdb->prefix}sew_colors ORDER BY name ASC");
+  }
+
+  public static function get_products() {
+    global $wpdb;
+    return $wpdb->get_results("SELECT * FROM {$wpdb->prefix}sew_products ORDER BY name ASC");
+  }
+
+  public static function get_product($id) {
+    global $wpdb;
+    return $wpdb->get_row($wpdb->prepare("SELECT * FROM {$wpdb->prefix}sew_products WHERE id=%d", (int)$id));
+  }
+
+  public static function color_name($cid) {
+    global $wpdb;
+    $cid = (int)$cid;
+    if ($cid <= 0) return '';
+    return (string)$wpdb->get_var($wpdb->prepare("SELECT name FROM {$wpdb->prefix}sew_colors WHERE id=%d", $cid));
+  }
+
+  // Баланс сырья по material_id + color_id (color_id null/0 -> без цвета)
+  public static function balance($mid, $cid) {
+    global $wpdb;
+    $mv = $wpdb->prefix.'sew_stock_moves';
+    $mid = (int)$mid;
+    $cid = ($cid === null) ? 0 : (int)$cid;
+
+    return (float)$wpdb->get_var($wpdb->prepare("
+      SELECT COALESCE(SUM(CASE WHEN move_type='in' THEN qty ELSE -qty END),0)
+      FROM $mv
+      WHERE material_id=%d AND COALESCE(color_id,0)=%d
+    ", $mid, $cid));
+  }
+
+  // Карта остатков сырья
+  public static function balances_map() {
+    global $wpdb;
+    $mv = $wpdb->prefix.'sew_stock_moves';
+    $rows = $wpdb->get_results("
+      SELECT material_id, COALESCE(color_id,0) AS color_id,
+             COALESCE(SUM(CASE WHEN move_type='in' THEN qty ELSE -qty END),0) AS balance
+      FROM $mv
+      GROUP BY material_id, COALESCE(color_id,0)
+    ");
+    $map = [];
+    foreach ($rows as $r) {
+      $mid=(int)$r->material_id; $cid=(int)$r->color_id;
+      if (!isset($map[$mid])) $map[$mid]=[];
+      $map[$mid][$cid]=(float)$r->balance;
+    }
+    return $map;
+  }
+
+  // BOM
+  public static function get_bom($product_id) {
+    global $wpdb;
+    return $wpdb->get_results($wpdb->prepare("
+      SELECT b.*, m.name AS material_name, m.unit, m.has_color
+      FROM {$wpdb->prefix}sew_bom b
+      JOIN {$wpdb->prefix}sew_materials m ON m.id=b.material_id
+      WHERE b.product_id=%d
+      ORDER BY m.name ASC
+    ", (int)$product_id));
+  }
+
+  public static function product_has_colored_materials($product_id) {
+    global $wpdb;
+    return (int)$wpdb->get_var($wpdb->prepare("
+      SELECT COUNT(*)
+      FROM {$wpdb->prefix}sew_bom b
+      JOIN {$wpdb->prefix}sew_materials m ON m.id=b.material_id
+      WHERE b.product_id=%d AND m.has_color=1
+    ", (int)$product_id));
+  }
+
+  // Склад ГП баланс
+  public static function fg_balance($product_id, $color_id = null) {
+    global $wpdb;
+    $tbl = $wpdb->prefix.'sew_fg_stock';
+
+    if ($color_id === null) {
+      $cond = "color_id IS NULL";
+      $sql  = $wpdb->prepare("SELECT COALESCE(SUM(CASE WHEN move_type='production' THEN qty WHEN move_type='sale' THEN -qty ELSE 0 END),0)
+                              FROM $tbl WHERE product_id=%d AND $cond", (int)$product_id);
+      return (float)$wpdb->get_var($sql);
+    }
+
+    $sql = $wpdb->prepare("SELECT COALESCE(SUM(CASE WHEN move_type='production' THEN qty WHEN move_type='sale' THEN -qty ELSE 0 END),0)
+                           FROM $tbl WHERE product_id=%d AND color_id=%d", (int)$product_id, (int)$color_id);
+    return (float)$wpdb->get_var($sql);
+  }
+
+  public static function generate_order_number() {
+    global $wpdb;
+    $prefix = 'PROD-' . date('Y-m-');
+    $last = $wpdb->get_var($wpdb->prepare(
+      "SELECT order_number FROM {$wpdb->prefix}sew_production
+       WHERE order_number LIKE %s ORDER BY id DESC LIMIT 1",
+      $prefix.'%'
+    ));
+    $num = 1;
+    if ($last) $num = (int)substr($last, strlen($prefix)) + 1;
+    return $prefix . str_pad($num, 3, '0', STR_PAD_LEFT);
+  }
+
+  /* =========================
+   * EXPORT LEDGER (CSV)
+   * ========================= */
+  public static function handle_export() {
+    if (!isset($_GET['page']) || $_GET['page'] !== 'sew-erp-ledger' || !isset($_GET['export'])) return;
+    self::must_cap(self::CAP_MANAGER);
+    check_admin_referer('sew_export_ledger');
+    self::export_csv();
+  }
+
+  private static function export_csv() {
+    global $wpdb;
+
+    header('Content-Type: text/csv; charset=utf-8');
+    header('Content-Disposition: attachment; filename=sew-erp-ledger-'.date('Y-m-d-H-i').'.csv');
+
+    $output = fopen('php://output', 'w');
+    fputcsv($output, ['ID','Дата','Сырьё','Цвет','Тип','Количество','Ед.','Цена за 1','Сумма','Примечание'], ';');
+
+    $moves_t = $wpdb->prefix.'sew_stock_moves';
+    $materials_t = $wpdb->prefix.'sew_materials';
+    $colors_t = $wpdb->prefix.'sew_colors';
+
+    $rows = $wpdb->get_results("
+      SELECT mv.id, mv.created_at, mv.move_type, mv.qty, mv.price, mv.note,
+             m.name AS material_name, m.unit,
+             COALESCE(c.name,'') AS color_name
+      FROM $moves_t mv
+      LEFT JOIN $materials_t m ON m.id=mv.material_id
+      LEFT JOIN $colors_t c ON c.id=mv.color_id
+      ORDER BY mv.id DESC
+    ");
+
+    foreach ($rows as $row) {
+      $sum = ($row->price !== null && $row->qty !== null) ? (float)$row->price * (float)$row->qty : null;
+      fputcsv($output, [
+        $row->id,
+        $row->created_at,
+        $row->material_name,
+        $row->color_name ?: '—',
+        $row->move_type === 'in' ? 'Приход' : 'Списание',
+        number_format((float)$row->qty, 3, '.', ''),
+        $row->unit,
+        $row->price !== null ? number_format((float)$row->price, 2, '.', '') : '',
+        $sum !== null ? number_format($sum, 2, '.', '') : '',
+        $row->note ?: ''
+      ], ';');
+    }
+
+    fclose($output);
+    exit;
+  }
+
+  /* =========================
+   * PAGE: MATERIALS
+   * ========================= */
+  public static function page_materials() {
+    self::must_cap(self::CAP_MANAGER);
+    self::styles();
+    global $wpdb;
+
+    $t = $wpdb->prefix.'sew_materials';
+    $units = ['м'=>'м','шт'=>'шт','катушка'=>'катушка','упаковка'=>'упаковка'];
+
+    // update
+    if (!empty($_POST['sew_update_material'])) {
+      check_admin_referer('sew_update_material');
+
+      $id=(int)($_POST['id']??0);
+      $name=sanitize_text_field($_POST['name']??'');
+      $unit=sanitize_text_field($_POST['unit']??'м');
+      $price=(float)self::fqty($_POST['price']??0);
+      $has_color = !empty($_POST['has_color']) ? 1 : 0;
+
+      if ($id<=0 || $name==='') {
+        self::err('Заполните название.');
+      } else {
+        if (!isset($units[$unit])) $unit='м';
+        $exists = (int)$wpdb->get_var($wpdb->prepare("SELECT COUNT(*) FROM $t WHERE name=%s AND id!=%d", $name, $id));
+        if ($exists>0) {
+          self::err('Сырьё с таким названием уже существует.');
+        } else {
+          $wpdb->update($t, ['name'=>$name,'unit'=>$unit,'price'=>$price,'has_color'=>$has_color], ['id'=>$id]);
+          self::log_action('update_material', compact('id','name','unit','price','has_color'));
+          self::ok('Сырьё обновлено.');
+        }
+      }
+    }
+
+    // add
+    if (!empty($_POST['sew_add_material'])) {
+      check_admin_referer('sew_add_material');
+
+      $name=sanitize_text_field($_POST['name']??'');
+      $unit=sanitize_text_field($_POST['unit']??'м');
+      $price=(float)self::fqty($_POST['price']??0);
+      $has_color = !empty($_POST['has_color']) ? 1 : 0;
+
+      if ($name==='') {
+        self::err('Введите название сырья.');
+      } else {
+        if (!isset($units[$unit])) $unit='м';
+        $exists = (int)$wpdb->get_var($wpdb->prepare("SELECT COUNT(*) FROM $t WHERE name=%s", $name));
+        if ($exists>0) {
+          self::err('Сырьё с таким названием уже существует.');
+        } else {
+          $wpdb->insert($t, ['name'=>$name,'unit'=>$unit,'price'=>$price,'has_color'=>$has_color]);
+          self::log_action('add_material', ['id'=>$wpdb->insert_id,'name'=>$name,'unit'=>$unit,'price'=>$price,'has_color'=>$has_color]);
+          self::ok('Сырьё добавлено.');
+        }
+      }
+    }
+
+    $edit_id = isset($_GET['edit_id']) ? (int)$_GET['edit_id'] : 0;
+    $edit = $edit_id>0 ? $wpdb->get_row($wpdb->prepare("SELECT * FROM $t WHERE id=%d", $edit_id)) : null;
+    $rows = $wpdb->get_results("SELECT * FROM $t ORDER BY name ASC, id DESC");
+    ?>
+    <div class="wrap sew-wrap">
+      <div class="sew-header">
+        <h1>📦 Сырьё</h1>
+        <div class="sew-muted">Название + единица + базовая цена + признак «есть цвет»</div>
+      </div>
+
+      <div class="sew-card">
+        <div class="sew-card-title"><?php echo $edit ? 'Изменить сырьё' : 'Добавить сырьё'; ?></div>
+
+        <?php if ($edit): ?>
+          <form method="post" class="sew-form">
+            <?php wp_nonce_field('sew_update_material'); ?>
+            <input type="hidden" name="sew_update_material" value="1">
+            <input type="hidden" name="id" value="<?php echo esc_attr((int)$edit->id); ?>">
+            <div class="sew-row">
+              <input name="name" value="<?php echo esc_attr($edit->name); ?>" placeholder="Название" required>
+              <select name="unit" style="min-width:120px">
+                <?php foreach ($units as $v=>$lbl): ?>
+                  <option value="<?php echo esc_attr($v); ?>" <?php selected($edit->unit, $v); ?>><?php echo esc_html($lbl); ?></option>
+                <?php endforeach; ?>
+              </select>
+              <input name="price" value="<?php echo esc_attr(number_format((float)$edit->price,2,'.','')); ?>" placeholder="Цена за 1" required style="min-width:160px">
+              <label style="display:flex; gap:8px; align-items:center; padding:8px 10px; border:1px solid #e2e8f0; border-radius:10px; background:#fff;">
+                <input type="checkbox" name="has_color" value="1" <?php checked(!empty($edit->has_color)); ?>>
+                <span>Есть цвет</span>
+              </label>
+              <button class="sew-btn">Сохранить</button>
+              <a class="sew-btn" style="background:#64748b" href="<?php echo esc_url(admin_url('admin.php?page=sew-erp')); ?>">Отмена</a>
+            </div>
+          </form>
+        <?php else: ?>
+          <form method="post" class="sew-form">
+            <?php wp_nonce_field('sew_add_material'); ?>
+            <input type="hidden" name="sew_add_material" value="1">
+            <div class="sew-row">
+              <input name="name" placeholder="Название" required>
+              <select name="unit" style="min-width:120px">
+                <?php foreach ($units as $v=>$lbl): ?>
+                  <option value="<?php echo esc_attr($v); ?>"><?php echo esc_html($lbl); ?></option>
+                <?php endforeach; ?>
+              </select>
+              <input name="price" placeholder="Цена за 1" required style="min-width:160px">
+              <label style="display:flex; gap:8px; align-items:center; padding:8px 10px; border:1px solid #e2e8f0; border-radius:10px; background:#fff;">
+                <input type="checkbox" name="has_color" value="1">
+                <span>Есть цвет</span>
+              </label>
+              <button class="sew-btn">Добавить</button>
+            </div>
+          </form>
+        <?php endif; ?>
+      </div>
+
+      <div class="sew-card">
+        <div class="sew-card-title">Список (<?php echo (int)count($rows); ?>)</div>
+        <table class="sew-table">
+          <thead><tr><th>ID</th><th>Название</th><th>Ед.</th><th>Цена</th><th>Цвет</th><th></th></tr></thead>
+          <tbody>
+            <?php foreach ($rows as $r): ?>
+              <tr>
+                <td><?php echo esc_html($r->id); ?></td>
+                <td><strong><?php echo esc_html($r->name); ?></strong></td>
+                <td><?php echo esc_html($r->unit); ?></td>
+                <td><?php echo esc_html(number_format((float)$r->price,2,'.',' ')); ?> ₽</td>
+                <td><?php echo !empty($r->has_color) ? '✅ есть' : '— нет'; ?></td>
+                <td style="width:120px">
+                  <a class="sew-btn sew-btn-small" href="<?php echo esc_url(admin_url('admin.php?page=sew-erp&edit_id='.(int)$r->id)); ?>">Изменить</a>
+                </td>
+              </tr>
+            <?php endforeach; ?>
+          </tbody>
+        </table>
+      </div>
+    </div>
+    <?php
+  }
+
+  /* =========================
+   * PAGE: COLORS
+   * ========================= */
+  public static function page_colors() {
+    self::must_cap(self::CAP_MANAGER);
+    self::styles();
+    global $wpdb;
+
+    $t  = $wpdb->prefix.'sew_colors';
+    $mv = $wpdb->prefix.'sew_stock_moves';
+
+    // add/update normalize
+    $normalize = function($name){
+      $name = sanitize_text_field($name);
+      $name = preg_replace('/\s+/u',' ',trim($name));
+      if ($name==='') return '';
+      $low = mb_strtolower($name);
+      return mb_strtoupper(mb_substr($low,0,1)).mb_substr($low,1);
+    };
+
+    if (!empty($_POST['sew_add_color'])) {
+      check_admin_referer('sew_add_color');
+      $name = $normalize($_POST['name'] ?? '');
+      if ($name==='') self::err('Введите название цвета.');
+      else {
+        $exists = (int)$wpdb->get_var($wpdb->prepare("SELECT COUNT(*) FROM $t WHERE name=%s", $name));
+        if ($exists>0) self::err('Такой цвет уже существует.');
+        else {
+          $wpdb->insert($t, ['name'=>$name]);
+          self::log_action('add_color', ['id'=>$wpdb->insert_id,'name'=>$name]);
+          self::ok('Цвет добавлен.');
+        }
+      }
+    }
+
+    if (!empty($_POST['sew_update_color'])) {
+      check_admin_referer('sew_update_color');
+      $id=(int)($_POST['id']??0);
+      $name = $normalize($_POST['name'] ?? '');
+      if ($id<=0 || $name==='') self::err('Заполните название.');
+      else {
+        $exists = (int)$wpdb->get_var($wpdb->prepare("SELECT COUNT(*) FROM $t WHERE name=%s AND id<>%d", $name, $id));
+        if ($exists>0) self::err('Такой цвет уже существует.');
+        else {
+          $wpdb->update($t, ['name'=>$name], ['id'=>$id]);
+          self::log_action('update_color', ['id'=>$id,'name'=>$name]);
+          self::ok('Цвет обновлён.');
+        }
+      }
+    }
+
+    if (!empty($_GET['delete_id'])) {
+      $id=(int)$_GET['delete_id'];
+      check_admin_referer('sew_delete_color_'.$id);
+      $used = (int)$wpdb->get_var($wpdb->prepare("SELECT COUNT(*) FROM $mv WHERE color_id=%d", $id));
+      if ($used>0) self::err('Нельзя удалить: цвет используется в движениях склада.');
+      else {
+        $color_name = (string)$wpdb->get_var($wpdb->prepare("SELECT name FROM $t WHERE id=%d", $id));
+        $wpdb->delete($t, ['id'=>$id]);
+        self::log_action('delete_color', ['id'=>$id,'name'=>$color_name]);
+        self::ok('Цвет удалён.');
+      }
+    }
+
+    $edit_id = isset($_GET['edit_id']) ? (int)$_GET['edit_id'] : 0;
+    $edit = $edit_id>0 ? $wpdb->get_row($wpdb->prepare("SELECT * FROM $t WHERE id=%d", $edit_id)) : null;
+    $rows = $wpdb->get_results("SELECT * FROM $t ORDER BY name ASC");
+    ?>
+    <div class="wrap sew-wrap">
+      <div class="sew-header">
+        <h1>🎨 Цвета</h1>
+        <div class="sew-muted">Справочник (выбирается в приходе/производстве)</div>
+      </div>
+
+      <div class="sew-card">
+        <div class="sew-card-title"><?php echo $edit ? 'Изменить цвет' : 'Добавить цвет'; ?></div>
+
+        <?php if ($edit): ?>
+          <form method="post" class="sew-form">
+            <?php wp_nonce_field('sew_update_color'); ?>
+            <input type="hidden" name="sew_update_color" value="1">
+            <input type="hidden" name="id" value="<?php echo esc_attr((int)$edit->id); ?>">
+            <div class="sew-row">
+              <input name="name" value="<?php echo esc_attr($edit->name); ?>" placeholder="Красный" required>
+              <button class="sew-btn">Сохранить</button>
+              <a class="sew-btn" style="background:#64748b" href="<?php echo esc_url(admin_url('admin.php?page=sew-erp-colors')); ?>">Отмена</a>
+            </div>
+          </form>
+        <?php else: ?>
+          <form method="post" class="sew-form">
+            <?php wp_nonce_field('sew_add_color'); ?>
+            <input type="hidden" name="sew_add_color" value="1">
+            <div class="sew-row">
+              <input name="name" placeholder="Красный" required>
+              <button class="sew-btn">Добавить</button>
+            </div>
+          </form>
+        <?php endif; ?>
+      </div>
+
+      <div class="sew-card">
+        <div class="sew-card-title">Список (<?php echo (int)count($rows); ?>)</div>
+        <table class="sew-table">
+          <thead><tr><th>ID</th><th>Название</th><th></th></tr></thead>
+          <tbody>
+            <?php foreach ($rows as $r):
+              $del = wp_nonce_url(admin_url('admin.php?page=sew-erp-colors&delete_id='.(int)$r->id), 'sew_delete_color_'.(int)$r->id);
+            ?>
+              <tr>
+                <td><?php echo esc_html($r->id); ?></td>
+                <td><strong><?php echo esc_html($r->name); ?></strong></td>
+                <td style="width:190px">
+                  <a class="sew-btn sew-btn-small" href="<?php echo esc_url(admin_url('admin.php?page=sew-erp-colors&edit_id='.(int)$r->id)); ?>">Изменить</a>
+                  <a class="sew-btn sew-btn-danger sew-btn-small" href="<?php echo esc_url($del); ?>" onclick="return confirm('Удалить цвет?')">Удалить</a>
+                </td>
+              </tr>
+            <?php endforeach; ?>
+          </tbody>
+        </table>
+      </div>
+    </div>
+    <?php
+  }
+
+  /* =========================
+   * PAGE: STOCK (сырьё)
+   * ========================= */
+  public static function page_stock() {
+    self::must_cap(self::CAP_VIEWER);
+    self::styles();
+    global $wpdb;
+
+    $moves_t = $wpdb->prefix.'sew_stock_moves';
+
+    // delete row movements (material+color)
+    if (!empty($_POST['sew_delete_stock_row'])) {
+      check_admin_referer('sew_delete_stock_row');
+
+      $mid = (int)($_POST['material_id'] ?? 0);
+      $cid = (int)($_POST['color_id'] ?? 0);
+
+      if ($mid<=0) self::err('Некорректное сырьё.');
+      else {
+        if ($cid<=0) {
+          $deleted = $wpdb->query($wpdb->prepare("DELETE FROM $moves_t WHERE material_id=%d AND (color_id IS NULL OR color_id=0)", $mid));
+        } else {
+          $deleted = $wpdb->query($wpdb->prepare("DELETE FROM $moves_t WHERE material_id=%d AND color_id=%d", $mid, $cid));
+        }
+        self::log_action('delete_stock_row', ['material_id'=>$mid,'color_id'=>$cid,'deleted_count'=>(int)$deleted]);
+        self::ok('Удалено движений по этой строке: '.(int)$deleted);
+        wp_safe_redirect(admin_url('admin.php?page=sew-erp-stock'));
+        exit;
+      }
+    }
+
+    $materials = self::get_materials();
+    $colors    = self::get_colors();
+
+    $cname = [0 => '— Без цвета —'];
+    foreach ($colors as $c) $cname[(int)$c->id] = (string)$c->name;
+
+    $bal = self::balances_map();
+    ?>
+    <div class="wrap sew-wrap">
+      <div class="sew-header">
+        <h1>📊 Склад сырья</h1>
+        <div class="sew-muted">Остатки сырья по цветам (удаление — построчно)</div>
+      </div>
+
+      <div class="sew-card">
+        <div class="sew-card-title">Остатки</div>
+
+        <table class="sew-table">
+          <thead><tr><th>Сырьё</th><th>Цвет</th><th>Остаток</th><th>Ед.</th><th style="width:140px"></th></tr></thead>
+          <tbody>
+            <?php
+              $total_items=0;
+              foreach ($materials as $m):
+                $mid=(int)$m->id;
+                $rows = $bal[$mid] ?? [0=>0];
+                foreach ($rows as $cid=>$qty):
+                  $cid=(int)$cid; $qty=(float)$qty;
+                  if ($qty==0 && empty($_GET['show_zero'])) continue;
+                  $total_items++;
+            ?>
+              <tr>
+                <td><strong><?php echo esc_html($m->name); ?></strong></td>
+                <td><?php echo esc_html($cname[$cid] ?? ('#'.$cid)); ?></td>
+                <td><?php echo esc_html(number_format($qty,3,'.',' ')); ?></td>
+                <td><?php echo esc_html($m->unit); ?></td>
+                <td>
+                  <form method="post" onsubmit="return confirm('Удалить ВСЕ движения по этой строке (сырьё+цвет)? Остаток станет 0.');">
+                    <?php wp_nonce_field('sew_delete_stock_row'); ?>
+                    <input type="hidden" name="sew_delete_stock_row" value="1">
+                    <input type="hidden" name="material_id" value="<?php echo esc_attr($mid); ?>">
+                    <input type="hidden" name="color_id" value="<?php echo esc_attr($cid); ?>">
+                    <button class="sew-btn sew-btn-danger sew-btn-small">Удалить</button>
+                  </form>
+                </td>
+              </tr>
+            <?php endforeach; endforeach; ?>
+
+            <?php if ($total_items===0): ?>
+              <tr>
+                <td colspan="5" style="text-align:center;padding:40px">
+                  <div style="color:#64748b;font-size:14px">
+                    Нет остатков.
+                    <?php if (empty($_GET['show_zero'])): ?>
+                      <a href="<?php echo esc_url(add_query_arg('show_zero','1')); ?>">Показать нулевые остатки</a>
+                    <?php endif; ?>
+                  </div>
+                </td>
+              </tr>
+            <?php endif; ?>
+          </tbody>
+        </table>
+
+        <div style="margin-top:15px;display:flex;justify-content:space-between;align-items:center">
+          <div class="sew-muted">Кнопка удаляет движения только по выбранной строке (сырьё + цвет).</div>
+          <div>
+            <?php if (!empty($_GET['show_zero'])): ?>
+              <a href="<?php echo esc_url(remove_query_arg('show_zero')); ?>" class="sew-btn sew-btn-small">Скрыть нулевые</a>
+            <?php else: ?>
+              <a href="<?php echo esc_url(add_query_arg('show_zero','1')); ?>" class="sew-btn sew-btn-small">Показать нулевые</a>
+            <?php endif; ?>
+          </div>
+        </div>
+      </div>
+    </div>
+    <?php
+  }
+
+  /* =========================
+   * PAGE: IN (приход)
+   * ========================= */
+  public static function page_in() {
+    self::must_cap(self::CAP_MANAGER);
+    self::styles();
+    global $wpdb;
+
+    $moves_t     = $wpdb->prefix.'sew_stock_moves';
+    $materials_t = $wpdb->prefix.'sew_materials';
+    $colors_t    = $wpdb->prefix.'sew_colors';
+
+    // delete incoming by id (only move_type=in)
+    if (!empty($_GET['delete_in_id'])) {
+      $del_id = (int)$_GET['delete_in_id'];
+      check_admin_referer('sew_delete_in_'.$del_id);
+      $row = $wpdb->get_row($wpdb->prepare("SELECT id, move_type FROM $moves_t WHERE id=%d", $del_id));
+      if (!$row) self::err('Не найдено движение для удаления.');
+      elseif ($row->move_type!=='in') self::err('Удалять можно только приход.');
+      else {
+        $deleted = $wpdb->query($wpdb->prepare("DELETE FROM $moves_t WHERE id=%d", $del_id));
+        if ($deleted !== false) {
+          self::log_action('delete_incoming', ['move_id'=>$del_id]);
+          self::ok('Приход удалён.');
+        } else self::err('Удаление НЕ выполнено.');
+      }
+    }
+
+    $materials = $wpdb->get_results("SELECT id,name,unit,price AS base_price FROM `$materials_t` ORDER BY name ASC");
+    $colors    = $wpdb->get_results("SELECT * FROM `$colors_t` ORDER BY name ASC");
+
+    $mat_base_price = [];
+    foreach ($materials as $m) $mat_base_price[(int)$m->id] = ($m->base_price!==null ? (float)$m->base_price : null);
+
+    $js_colors = [];
+    foreach ($colors as $c) $js_colors[] = ['id'=>(int)$c->id,'name'=>(string)$c->name];
+
+    // add incoming
+    if (!empty($_POST['sew_stock_in'])) {
+      check_admin_referer('sew_stock_in');
+
+      $mid   = (int)($_POST['material_id'] ?? 0);
+      $cid   = (int)($_POST['color_id'] ?? 0);
+      $qty   = self::fqty($_POST['qty'] ?? 0);
+      $note  = sanitize_text_field($_POST['note'] ?? '');
+
+      $price_in = trim((string)($_POST['price'] ?? ''));
+      $price = ($price_in !== '') ? (float)self::fqty($price_in) : null;
+
+      if ($mid<=0 || $qty<=0) self::err('Выберите сырьё и укажите количество > 0.');
+      else {
+        if ($price === null) {
+          $bp = $mat_base_price[$mid] ?? null;
+          if ($bp !== null) $price = (float)$bp;
+        }
+
+        $color_id_db = ($cid>0) ? $cid : null;
+
+        $result = $wpdb->insert($moves_t, [
+          'material_id' => $mid,
+          'color_id'    => $color_id_db,
+          'move_type'   => 'in',
+          'qty'         => $qty,
+          'price'       => $price,
+          'note'        => ($note!=='' ? $note : null),
+          'created_at'  => current_time('mysql'),
+        ]);
+
+        if ($result !== false) {
+          $new_id = $wpdb->insert_id;
+          self::log_action('add_incoming', [
+            'move_id'=>$new_id,'material_id'=>$mid,'color_id'=>$color_id_db,'qty'=>$qty,'price'=>$price,'note'=>$note
+          ]);
+          self::ok('Приход оформлен.');
+        } else self::err('Ошибка при добавлении прихода.');
+      }
+    }
+
+    $rows = $wpdb->get_results("
+      SELECT mv.id, mv.created_at, mv.qty, mv.price, mv.note,
+             m.name AS material_name, m.unit,
+             COALESCE(c.name,'') AS color_name
+      FROM `$moves_t` mv
+      LEFT JOIN `$materials_t` m ON m.id=mv.material_id
+      LEFT JOIN `$colors_t` c ON c.id=mv.color_id
+      WHERE mv.move_type='in'
+      ORDER BY mv.id DESC
+      LIMIT 30
+    ");
+    ?>
+    <div class="wrap sew-wrap">
+      <div class="sew-header">
+        <h1>📥 Приход</h1>
+        <div class="sew-muted">Покупка сырья: выбираем сырьё + (опционально) цвет.</div>
+      </div>
+
+      <div class="sew-card">
+        <div class="sew-card-title">Оформить приход</div>
+
+        <form method="post" class="sew-form" id="sew-in-form">
+          <?php wp_nonce_field('sew_stock_in'); ?>
+          <input type="hidden" name="sew_stock_in" value="1">
+
+          <div class="sew-row">
+            <select name="material_id" id="sew_mat_id" required>
+              <option value="">— Сырьё —</option>
+              <?php foreach ($materials as $mat): ?>
+                <option value="<?php echo esc_attr((int)$mat->id); ?>" data-base-price="<?php echo esc_attr($mat_base_price[(int)$mat->id] ?? ''); ?>">
+                  <?php echo esc_html($mat->name); ?> (<?php echo esc_html($mat->unit); ?>)
+                </option>
+              <?php endforeach; ?>
+            </select>
+
+            <select name="color_id" id="sew_color_id" style="min-width:240px">
+              <option value="0">— Без цвета —</option>
+            </select>
+
+            <input name="qty" placeholder="Количество" required style="min-width:140px">
+            <input name="price" id="sew_price_input" placeholder="Цена за 1 (опц)" style="min-width:170px">
+            <input name="note" placeholder="Примечание" style="min-width:240px">
+            <button class="sew-btn">Оформить</button>
+          </div>
+
+          <div class="sew-muted" style="margin-top:8px">Если цену не указать — подтянется базовая цена из справочника сырья.</div>
+        </form>
+      </div>
+
+      <div class="sew-card">
+        <div class="sew-card-title">Последние 30 приходов</div>
+
+        <?php if (!$rows): ?>
+          <div class="sew-muted">Пока приходов нет.</div>
+        <?php else: ?>
+          <table class="sew-table">
+            <thead><tr>
+              <th>ID</th><th>Дата</th><th>Сырьё</th><th>Цвет</th><th>Кол-во</th><th>Ед.</th><th>Цена за 1</th><th>Сумма</th><th>Примечание</th><th></th>
+            </tr></thead>
+            <tbody>
+              <?php foreach ($rows as $r):
+                $del_url = wp_nonce_url(admin_url('admin.php?page=sew-erp-in&delete_in_id='.(int)$r->id), 'sew_delete_in_'.(int)$r->id);
+                $cname = $r->color_name !== '' ? $r->color_name : '—';
+                $sum = ($r->price !== null) ? (float)$r->price * (float)$r->qty : null;
+              ?>
+                <tr>
+                  <td><?php echo esc_html($r->id); ?></td>
+                  <td><?php echo esc_html($r->created_at); ?></td>
+                  <td><strong><?php echo esc_html($r->material_name); ?></strong></td>
+                  <td><?php echo esc_html($cname); ?></td>
+                  <td><?php echo esc_html(number_format((float)$r->qty,3,'.',' ')); ?></td>
+                  <td><?php echo esc_html($r->unit); ?></td>
+                  <td><?php echo ($r->price !== null ? esc_html(number_format((float)$r->price,2,'.',' ')).' ₽' : '—'); ?></td>
+                  <td><?php echo ($sum !== null ? esc_html(number_format((float)$sum,2,'.',' ')).' ₽' : '—'); ?></td>
+                  <td><?php echo esc_html($r->note ?? ''); ?></td>
+                  <td style="width:70px">
+                    <a class="sew-btn sew-btn-danger sew-btn-small" href="<?php echo esc_url($del_url); ?>" onclick="return confirm('Удалить этот приход?')">✕</a>
+                  </td>
+                </tr>
+              <?php endforeach; ?>
+            </tbody>
+          </table>
+        <?php endif; ?>
+      </div>
+    </div>
+
+    <script>
+      (function(){
+        const colors = <?php echo wp_json_encode($js_colors, JSON_UNESCAPED_UNICODE); ?>;
+        const colorSel = document.getElementById('sew_color_id');
+        const matSel = document.getElementById('sew_mat_id');
+        const priceInput = document.getElementById('sew_price_input');
+        if (!colorSel || !matSel || !priceInput) return;
+
+        // fill colors
+        colorSel.innerHTML = '';
+        const opt0 = document.createElement('option');
+        opt0.value = '0';
+        opt0.textContent = '— Без цвета —';
+        colorSel.appendChild(opt0);
+        colors.forEach(it => {
+          const o = document.createElement('option');
+          o.value = String(it.id);
+          o.textContent = it.name;
+          colorSel.appendChild(o);
+        });
+
+        // auto price
+        matSel.addEventListener('change', function() {
+          const selectedOption = this.options[this.selectedIndex];
+          const basePrice = selectedOption.getAttribute('data-base-price');
+          if (basePrice && basePrice !== '' && (!priceInput.value || priceInput.value === '')) {
+            priceInput.value = parseFloat(basePrice).toFixed(2);
+          }
+        });
+      })();
+    </script>
+    <?php
+  }
+
+  /* =========================
+   * PAGE: OUT (списание)
+   * ========================= */
+  public static function page_out() {
+    self::must_cap(self::CAP_MANAGER);
+    self::styles();
+    global $wpdb;
+
+    $mv = $wpdb->prefix.'sew_stock_moves';
+    $materials = self::get_materials();
+    $colors = self::get_colors();
+
+    if (!empty($_POST['sew_stock_out'])) {
+      check_admin_referer('sew_stock_out');
+
+      $mid=(int)($_POST['material_id']??0);
+      $cid=(int)($_POST['color_id']??0);
+      $qty=self::fqty($_POST['qty']??0);
+      $note = sanitize_text_field($_POST['note']??'');
+
+      if ($mid<=0 || $qty<=0) self::err('Выберите сырьё и укажите количество > 0.');
+      else {
+        $bal = self::balance($mid, $cid>0?$cid:null);
+        if ($qty > $bal) self::err('Недостаточно остатка. Доступно: '.number_format($bal,3,'.',' '));
+        else {
+          $result = $wpdb->insert($mv, [
+            'material_id'=>$mid,
+            'color_id'=>($cid>0?$cid:null),
+            'move_type'=>'out',
+            'qty'=>$qty,
+            'price'=>null,
+            'note'=>($note!==''?$note:null),
+            'created_at'=>current_time('mysql'),
+          ]);
+
+          if ($result !== false) {
+            self::log_action('add_outgoing', ['move_id'=>$wpdb->insert_id,'material_id'=>$mid,'color_id'=>($cid>0?$cid:null),'qty'=>$qty,'note'=>$note]);
+            self::ok('Списание оформлено.');
+          } else self::err('Ошибка при оформлении списания.');
+        }
+      }
+    }
+    ?>
+    <div class="wrap sew-wrap">
+      <div class="sew-header">
+        <h1>📤 Списание</h1>
+        <div class="sew-muted">Списание сырья (в минус нельзя)</div>
+      </div>
+
+      <div class="sew-card">
+        <div class="sew-card-title">Оформить списание</div>
+        <form method="post" class="sew-form">
+          <?php wp_nonce_field('sew_stock_out'); ?>
+          <input type="hidden" name="sew_stock_out" value="1">
+          <div class="sew-row">
+            <select name="material_id" required>
+              <option value="">— Сырьё —</option>
+              <?php foreach ($materials as $m): ?>
+                <option value="<?php echo esc_attr((int)$m->id); ?>"><?php echo esc_html($m->name); ?> (<?php echo esc_html($m->unit); ?>)</option>
+              <?php endforeach; ?>
+            </select>
+
+            <select name="color_id" style="min-width:240px">
+              <option value="0">— Без цвета —</option>
+              <?php foreach ($colors as $c): ?>
+                <option value="<?php echo esc_attr((int)$c->id); ?>"><?php echo esc_html($c->name); ?></option>
+              <?php endforeach; ?>
+            </select>
+
+            <input name="qty" placeholder="Количество" required style="min-width:140px">
+            <input name="note" placeholder="Примечание" style="min-width:220px">
+            <button class="sew-btn sew-btn-danger">Списать</button>
+          </div>
+        </form>
+      </div>
+    </div>
+    <?php
+  }
+
+  /* =========================
+   * PAGE: PRODUCTS
+   * ========================= */
+  public static function page_products() {
+    self::must_cap(self::CAP_MANAGER);
+    self::styles();
+    global $wpdb;
+
+    $t = $wpdb->prefix.'sew_products';
+    $categories = ['Одежда','Аксессуары','Бирки','Этикетки','Упаковка','Другое'];
+
+    if (!empty($_POST['sew_update_product'])) {
+      check_admin_referer('sew_update_product');
+      $id=(int)($_POST['id']??0);
+      $sku=sanitize_text_field($_POST['sku']??'');
+      $name=sanitize_text_field($_POST['name']??'');
+      $category=sanitize_text_field($_POST['category']??'');
+
+      if ($id<=0 || $sku==='' || $name==='') self::err('Заполните SKU и название.');
+      else {
+        $exists = (int)$wpdb->get_var($wpdb->prepare("SELECT COUNT(*) FROM $t WHERE sku=%s AND id!=%d", $sku, $id));
+        if ($exists>0) self::err('Изделие с таким SKU уже существует.');
+        else {
+          $wpdb->update($t, ['sku'=>$sku,'name'=>$name,'category'=>$category?:null], ['id'=>$id]);
+          self::log_action('update_product', compact('id','sku','name','category'));
+          self::ok('Изделие обновлено.');
+        }
+      }
+    }
+
+    if (!empty($_POST['sew_add_product'])) {
+      check_admin_referer('sew_add_product');
+      $sku=sanitize_text_field($_POST['sku']??'');
+      $name=sanitize_text_field($_POST['name']??'');
+      $category=sanitize_text_field($_POST['category']??'');
+
+      if ($sku==='' || $name==='') self::err('Введите SKU и название изделия.');
+      else {
+        $exists = (int)$wpdb->get_var($wpdb->prepare("SELECT COUNT(*) FROM $t WHERE sku=%s", $sku));
+        if ($exists>0) self::err('Изделие с таким SKU уже существует.');
+        else {
+          $wpdb->insert($t, ['sku'=>$sku,'name'=>$name,'category'=>$category?:null]);
+          self::log_action('add_product', ['id'=>$wpdb->insert_id,'sku'=>$sku,'name'=>$name,'category'=>$category]);
+          self::ok('Изделие добавлено.');
+        }
+      }
+    }
+
+    if (!empty($_GET['delete_id'])) {
+      $id=(int)$_GET['delete_id'];
+      check_admin_referer('sew_delete_product_'.$id);
+
+      $used_in_bom = (int)$wpdb->get_var($wpdb->prepare("SELECT COUNT(*) FROM {$wpdb->prefix}sew_bom WHERE product_id=%d", $id));
+      $used_in_prod= (int)$wpdb->get_var($wpdb->prepare("SELECT COUNT(*) FROM {$wpdb->prefix}sew_production WHERE product_id=%d", $id));
+      if ($used_in_bom>0 || $used_in_prod>0) self::err('Нельзя удалить: изделие используется в BOM или производстве.');
+      else {
+        $product = $wpdb->get_row($wpdb->prepare("SELECT sku,name FROM $t WHERE id=%d", $id));
+        $wpdb->delete($t, ['id'=>$id]);
+        self::log_action('delete_product', ['id'=>$id,'sku'=>$product->sku ?? '','name'=>$product->name ?? '']);
+        self::ok('Изделие удалено.');
+      }
+    }
+
+    $edit_id = isset($_GET['edit_id']) ? (int)$_GET['edit_id'] : 0;
+    $edit = $edit_id>0 ? $wpdb->get_row($wpdb->prepare("SELECT * FROM $t WHERE id=%d", $edit_id)) : null;
+    $rows = $wpdb->get_results("SELECT * FROM $t ORDER BY name ASC, id DESC");
+    ?>
+    <div class="wrap sew-wrap">
+      <div class="sew-header">
+        <h1>👕 Изделия</h1>
+        <div class="sew-muted">Справочник изделий (шаблоны для производства)</div>
+      </div>
+
+      <div class="sew-card">
+        <div class="sew-card-title"><?php echo $edit ? 'Изменить изделие' : 'Добавить изделие'; ?></div>
+
+        <?php if ($edit): ?>
+          <form method="post" class="sew-form">
+            <?php wp_nonce_field('sew_update_product'); ?>
+            <input type="hidden" name="sew_update_product" value="1">
+            <input type="hidden" name="id" value="<?php echo esc_attr((int)$edit->id); ?>">
+            <div class="sew-row">
+              <input name="sku" value="<?php echo esc_attr($edit->sku); ?>" placeholder="SKU" required style="min-width:160px">
+              <input name="name" value="<?php echo esc_attr($edit->name); ?>" placeholder="Название" required style="min-width:300px">
+              <select name="category" style="min-width:180px">
+                <option value="">— Категория —</option>
+                <?php foreach ($categories as $cat): ?>
+                  <option value="<?php echo esc_attr($cat); ?>" <?php selected($edit->category, $cat); ?>><?php echo esc_html($cat); ?></option>
+                <?php endforeach; ?>
+              </select>
+              <button class="sew-btn">Сохранить</button>
+              <a class="sew-btn" style="background:#64748b" href="<?php echo esc_url(admin_url('admin.php?page=sew-erp-products')); ?>">Отмена</a>
+            </div>
+          </form>
+        <?php else: ?>
+          <form method="post" class="sew-form">
+            <?php wp_nonce_field('sew_add_product'); ?>
+            <input type="hidden" name="sew_add_product" value="1">
+            <div class="sew-row">
+              <input name="sku" placeholder="SKU" required style="min-width:160px">
+              <input name="name" placeholder="Название" required style="min-width:300px">
+              <select name="category" style="min-width:180px">
+                <option value="">— Категория —</option>
+                <?php foreach ($categories as $cat): ?>
+                  <option value="<?php echo esc_attr($cat); ?>"><?php echo esc_html($cat); ?></option>
+                <?php endforeach; ?>
+              </select>
+              <button class="sew-btn">Добавить</button>
+            </div>
+          </form>
+        <?php endif; ?>
+      </div>
+
+      <div class="sew-card">
+        <div class="sew-card-title">Список изделий (<?php echo (int)count($rows); ?>)</div>
+        <table class="sew-table">
+          <thead><tr><th>ID</th><th>SKU</th><th>Название</th><th>Категория</th><th style="width:220px"></th></tr></thead>
+          <tbody>
+            <?php foreach ($rows as $r):
+              $del = wp_nonce_url(admin_url('admin.php?page=sew-erp-products&delete_id='.(int)$r->id), 'sew_delete_product_'.(int)$r->id);
+            ?>
+              <tr>
+                <td><?php echo esc_html($r->id); ?></td>
+                <td><code><?php echo esc_html($r->sku); ?></code></td>
+                <td><strong><?php echo esc_html($r->name); ?></strong></td>
+                <td><?php echo esc_html($r->category ?: '—'); ?></td>
+                <td>
+                  <a class="sew-btn sew-btn-small" href="<?php echo esc_url(admin_url('admin.php?page=sew-erp-bom&product_id='.(int)$r->id)); ?>">Карта</a>
+                  <a class="sew-btn sew-btn-small" href="<?php echo esc_url(admin_url('admin.php?page=sew-erp-products&edit_id='.(int)$r->id)); ?>">Изменить</a>
+                  <a class="sew-btn sew-btn-danger sew-btn-small" href="<?php echo esc_url($del); ?>" onclick="return confirm('Удалить изделие?')">Удалить</a>
+                </td>
+              </tr>
+            <?php endforeach; ?>
+          </tbody>
+        </table>
+      </div>
+    </div>
+    <?php
+  }
+
+  /* =========================
+   * PAGE: BOM
+   * ========================= */
+  public static function page_bom() {
+    self::must_cap(self::CAP_MANAGER);
+    self::styles();
+    global $wpdb;
+
+    $products  = self::get_products();
+    $materials = self::get_materials();
+
+    $product_id = isset($_GET['product_id']) ? (int)$_GET['product_id'] : 0;
+    $current_product = $product_id ? self::get_product($product_id) : null;
+
+    if (!empty($_POST['sew_add_bom_item'])) {
+      check_admin_referer('sew_add_bom_item');
+
+      $product_id = (int)($_POST['product_id'] ?? 0);
+      $material_id = (int)($_POST['material_id'] ?? 0);
+      $qty_per_unit = self::fqty($_POST['qty_per_unit'] ?? 0);
+
+      if ($product_id<=0 || $material_id<=0 || $qty_per_unit<=0) self::err('Заполните все поля корректно.');
+      else {
+        $exists = (int)$wpdb->get_var($wpdb->prepare("SELECT COUNT(*) FROM {$wpdb->prefix}sew_bom WHERE product_id=%d AND material_id=%d", $product_id, $material_id));
+        if ($exists>0) self::err('Этот материал уже есть в карте раскроя.');
+        else {
+          $wpdb->insert($wpdb->prefix.'sew_bom', ['product_id'=>$product_id,'material_id'=>$material_id,'qty_per_unit'=>$qty_per_unit]);
+          self::log_action('add_bom_item', compact('product_id','material_id','qty_per_unit'));
+          self::ok('Материал добавлен в карту раскроя.');
+        }
+      }
+    }
+
+    if (!empty($_GET['delete_bom_id'])) {
+      $bom_id = (int)$_GET['delete_bom_id'];
+      check_admin_referer('sew_delete_bom_'.$bom_id);
+
+      $bom_item = $wpdb->get_row($wpdb->prepare("SELECT * FROM {$wpdb->prefix}sew_bom WHERE id=%d", $bom_id));
+      if ($bom_item) {
+        $wpdb->delete($wpdb->prefix.'sew_bom', ['id'=>$bom_id]);
+        self::log_action('delete_bom_item', ['product_id'=>$bom_item->product_id,'material_id'=>$bom_item->material_id,'qty_per_unit'=>$bom_item->qty_per_unit]);
+        self::ok('Материал удалён из карты раскроя.');
+      }
+    }
+
+    $bom_items = $current_product ? self::get_bom($product_id) : [];
+    $has_colored_materials = false;
+    foreach ($bom_items as $item) { if ((int)$item->has_color===1) { $has_colored_materials=true; break; } }
+
+    ?>
+    <div class="wrap sew-wrap">
+      <div class="sew-header">
+        <h1>📋 Карта раскроя (BOM)</h1>
+        <div class="sew-muted">Материалы и расход на 1 изделие</div>
+      </div>
+
+      <div class="sew-card">
+        <div class="sew-card-title">Выберите изделие</div>
+        <div class="sew-form">
+          <div class="sew-row">
+            <select id="product_selector" style="min-width:350px">
+              <option value="0">— Выберите изделие —</option>
+              <?php foreach ($products as $p): ?>
+                <option value="<?php echo esc_attr($p->id); ?>" <?php selected($product_id, $p->id); ?>>
+                  <?php echo esc_html($p->name); ?> (<?php echo esc_html($p->sku); ?>)
+                </option>
+              <?php endforeach; ?>
+            </select>
+            <script>
+              document.getElementById('product_selector').addEventListener('change', function() {
+                var productId = this.value;
+                if (productId > 0) window.location.href = '<?php echo esc_url(admin_url('admin.php?page=sew-erp-bom&product_id=')); ?>' + productId;
+              });
+            </script>
+          </div>
+        </div>
+      </div>
+
+      <?php if ($current_product): ?>
+        <div class="sew-card">
+          <div class="sew-card-title">
+            Карта: <strong><?php echo esc_html($current_product->name); ?></strong> (<?php echo esc_html($current_product->sku); ?>)
+            <?php if ($has_colored_materials): ?>
+              <span class="sew-badge sew-badge-info" style="margin-left:10px">Требует выбора цвета при производстве</span>
+            <?php else: ?>
+              <span class="sew-badge sew-badge-secondary" style="margin-left:10px">Без цвета</span>
+            <?php endif; ?>
+          </div>
+
+          <form method="post" class="sew-form">
+            <?php wp_nonce_field('sew_add_bom_item'); ?>
+            <input type="hidden" name="sew_add_bom_item" value="1">
+            <input type="hidden" name="product_id" value="<?php echo esc_attr($product_id); ?>">
+            <div class="sew-row">
+              <select name="material_id" required style="min-width:300px">
+                <option value="">— Материал —</option>
+                <?php
+                  $added = [];
+                  foreach ($bom_items as $it) $added[] = (int)$it->material_id;
+                  foreach ($materials as $m):
+                    if (in_array((int)$m->id, $added, true)) continue;
+                ?>
+                  <option value="<?php echo esc_attr((int)$m->id); ?>">
+                    <?php echo esc_html($m->name); ?> (<?php echo esc_html($m->unit); ?><?php echo !empty($m->has_color)?', с цветом':''; ?>)
+                  </option>
+                <?php endforeach; ?>
+              </select>
+              <input name="qty_per_unit" placeholder="Расход на 1 изделие" required style="min-width:180px">
+              <button class="sew-btn">Добавить</button>
+            </div>
+          </form>
+        </div>
+
+        <div class="sew-card">
+          <div class="sew-card-title">Материалы (<?php echo (int)count($bom_items); ?>)</div>
+
+          <?php if (empty($bom_items)): ?>
+            <div class="sew-muted" style="text-align:center;padding:30px">Нет материалов. Добавьте выше.</div>
+          <?php else: ?>
+            <table class="sew-table">
+              <thead><tr><th>Материал</th><th>Цвет</th><th>Расход</th><th>Ед.</th><th style="width:100px"></th></tr></thead>
+              <tbody>
+                <?php foreach ($bom_items as $item):
+                  $delete_url = wp_nonce_url(admin_url('admin.php?page=sew-erp-bom&product_id='.$product_id.'&delete_bom_id='.(int)$item->id), 'sew_delete_bom_'.(int)$item->id);
+                ?>
+                  <tr>
+                    <td><strong><?php echo esc_html($item->material_name); ?></strong></td>
+                    <td>
+                      <?php if ((int)$item->has_color===1): ?>
+                        <span class="sew-badge sew-badge-info">Имеет цвет</span>
+                        <small style="color:#64748b">(возьмёт цвет изделия)</small>
+                      <?php else: ?>
+                        <span class="sew-badge sew-badge-secondary">Без цвета</span>
+                      <?php endif; ?>
+                    </td>
+                    <td><?php echo esc_html(number_format((float)$item->qty_per_unit,3,'.',' ')); ?></td>
+                    <td><?php echo esc_html($item->unit); ?></td>
+                    <td>
+                      <a class="sew-btn sew-btn-danger sew-btn-small" href="<?php echo esc_url($delete_url); ?>" onclick="return confirm('Удалить материал из карты?')">✕</a>
+                    </td>
+                  </tr>
+                <?php endforeach; ?>
+              </tbody>
+            </table>
+          <?php endif; ?>
+        </div>
+      <?php else: ?>
+        <div class="sew-card"><div class="sew-muted" style="text-align:center;padding:40px">Выберите изделие выше.</div></div>
+      <?php endif; ?>
+    </div>
+    <?php
+  }
+
+  /* =========================
+   * PRODUCTION: consume materials
+   * ========================= */
+  private static function consume_materials_for_production($order_id, $product_id, $product_color_id, $qty) {
+    global $wpdb;
+
+    $bom_items = self::get_bom($product_id);
+    if (empty($bom_items)) {
+      return ['success'=>false,'message'=>'В BOM нет материалов'];
+    }
+
+    $moves_tbl = $wpdb->prefix.'sew_stock_moves';
+
+    // 1) Проверяем наличие всех материалов
+    $errors = [];
+    foreach ($bom_items as $item) {
+      $material_color_id = ((int)$item->has_color===1) ? (int)$product_color_id : null;
+      $required_qty = (float)$item->qty_per_unit * (float)$qty;
+      $balance = self::balance((int)$item->material_id, $material_color_id);
+      if ($balance < $required_qty) {
+        $color_name = $material_color_id ? self::color_name($material_color_id) : 'без цвета';
+        $errors[] = "{$item->material_name} ({$color_name}): нужно {$required_qty} {$item->unit}, есть {$balance}";
+      }
+    }
+    if (!empty($errors)) return ['success'=>false,'message'=>implode('; ', $errors)];
+
+    // 2) Не списаны ли уже
+    $already = (int)$wpdb->get_var($wpdb->prepare(
+      "SELECT COUNT(*) FROM $moves_tbl WHERE note=%s",
+      "Производство заказа #{$order_id}"
+    ));
+    if ($already>0) return ['success'=>false,'message'=>'Материалы уже списаны для этого заказа'];
+
+    // 3) Списываем
+    foreach ($bom_items as $item) {
+      $material_color_id = ((int)$item->has_color===1) ? (int)$product_color_id : null;
+      $required_qty = (float)$item->qty_per_unit * (float)$qty;
+
+      $wpdb->insert($moves_tbl, [
+        'material_id' => (int)$item->material_id,
+        'color_id'    => $material_color_id ? (int)$material_color_id : null,
+        'move_type'   => 'out',
+        'qty'         => $required_qty,
+        'price'       => null,
+        'note'        => "Производство заказа #{$order_id}",
+        'created_at'  => current_time('mysql'),
+      ]);
+
+      self::log_action('consume_material_for_production', [
+        'order_id'=>$order_id,
+        'material_id'=>(int)$item->material_id,
+        'color_id'=>$material_color_id ? (int)$material_color_id : null,
+        'qty'=>$required_qty,
+        'product_id'=>$product_id,
+        'product_qty'=>$qty
+      ]);
+    }
+
+    return ['success'=>true];
+  }
+
+  /* =========================
+   * PRODUCTION: status transition rules
+   * ========================= */
+  private static function production_status_flow() {
+    return [
+      'draft'     => ['cutting','cancelled'],
+      'cutting'   => ['sewing'],
+      'sewing'    => ['packing'],
+      'packing'   => ['completed'],
+      'completed' => [],
+      'cancelled' => []
+    ];
+  }
+
+  private static function production_status_names() {
+    return [
+      'draft' => 'Черновик',
+      'cutting' => 'Раскрой',
+      'sewing' => 'В производстве',
+      'packing' => 'На упаковке',
+      'completed' => 'Готово',
+      'cancelled' => 'Отменено'
+    ];
+  }
+
+  private static function production_status_colors() {
+    return [
+      'draft' => '#94a3b8',
+      'cutting' => '#f59e0b',
+      'sewing' => '#3b82f6',
+      'packing' => '#8b5cf6',
+      'completed' => '#10b981',
+      'cancelled' => '#ef4444'
+    ];
+  }
+
+  /* =========================
+   * PAGE: PRODUCTION
+   * ========================= */
+  public static function page_production() {
+    self::must_cap(self::CAP_MANAGER);
+    self::styles();
+    global $wpdb;
+
+    $products = self::get_products();
+    $colors   = self::get_colors();
+    $prod_tbl = $wpdb->prefix.'sew_production';
+    $fg_tbl   = $wpdb->prefix.'sew_fg_stock';
+
+    // Create order
+    if (!empty($_POST['sew_create_production'])) {
+      check_admin_referer('sew_create_production');
+
+      $product_id = (int)($_POST['product_id'] ?? 0);
+      $color_id   = !empty($_POST['color_id']) ? (int)$_POST['color_id'] : null;
+      $qty        = self::fqty($_POST['qty'] ?? 0);
+      $notes      = sanitize_text_field($_POST['notes'] ?? '');
+      $start_cutting = !empty($_POST['start_cutting']);
+
+      if ($product_id<=0 || $qty<=0) self::err('Выберите изделие и укажите количество > 0.');
+      else {
+        $needs_color = self::product_has_colored_materials($product_id) > 0;
+        if ($needs_color && empty($color_id)) self::err('Для этого изделия нужно выбрать цвет (есть материалы с цветом).');
+        else {
+          $order_number = self::generate_order_number();
+          $user_id = get_current_user_id();
+
+          $ok = $wpdb->insert($prod_tbl, [
+            'order_number'=>$order_number,
+            'product_id'=>$product_id,
+            'color_id'=>$color_id,
+            'qty'=>$qty,
+            'status'=>$start_cutting ? 'cutting' : 'draft',
+            'notes'=>$notes ?: null,
+            'user_id'=>$user_id,
+            'created_at'=>current_time('mysql'),
+            'updated_at'=>current_time('mysql'),
+          ]);
+
+          if ($ok !== false) {
+            $order_id = $wpdb->insert_id;
+            self::log_action('create_production', [
+              'order_id'=>$order_id,'order_number'=>$order_number,'product_id'=>$product_id,'color_id'=>$color_id,'qty'=>$qty,'status'=>$start_cutting?'cutting':'draft'
+            ]);
+
+            if ($start_cutting) {
+              $consumed = self::consume_materials_for_production($order_id, $product_id, $color_id, $qty);
+              if ($consumed['success']) self::ok("Заказ {$order_number} создан и материалы списаны.");
+              else {
+                $wpdb->update($prod_tbl, ['status'=>'cancelled'], ['id'=>$order_id]);
+                self::err("Заказ {$order_number} создан, но НЕ хватило материалов: ".$consumed['message']);
+              }
+            } else {
+              self::ok("Заказ {$order_number} создан в статусе 'Черновик'.");
+            }
+          } else self::err('Ошибка при создании заказа.');
+        }
+      }
+    }
+
+    // Orders list
+    $orders = $wpdb->get_results("
+      SELECT p.*, pr.name AS product_name, pr.sku, c.name AS color_name
+      FROM $prod_tbl p
+      LEFT JOIN {$wpdb->prefix}sew_products pr ON pr.id=p.product_id
+      LEFT JOIN {$wpdb->prefix}sew_colors c ON c.id=p.color_id
+      ORDER BY p.created_at DESC
+      LIMIT 100
+    ");
+
+    $nonce_change = wp_create_nonce('sew_prod_change_status');
+    ?>
+    <div class="wrap sew-wrap">
+      <div class="sew-header">
+        <h1>🏭 Производство</h1>
+        <div class="sew-muted">Создание и управление производственными заказами</div>
+      </div>
+
+      <div class="sew-card">
+        <div class="sew-card-title">Новый производственный заказ</div>
+
+        <form method="post" class="sew-form" id="production-form">
+          <?php wp_nonce_field('sew_create_production'); ?>
+          <input type="hidden" name="sew_create_production" value="1">
+
+          <div class="sew-row" style="flex-wrap:wrap; align-items:flex-start;">
+            <div style="flex:1; min-width:300px;">
+              <div style="margin-bottom:8px;font-size:13px;color:#475569">Изделие *</div>
+              <select name="product_id" id="product_id" required style="width:100%">
+                <option value="">— Выберите изделие —</option>
+                <?php foreach ($products as $p): ?>
+                  <option value="<?php echo esc_attr($p->id); ?>"><?php echo esc_html($p->name); ?> (<?php echo esc_html($p->sku); ?>)</option>
+                <?php endforeach; ?>
+              </select>
+            </div>
+
+            <div style="flex:1; min-width:200px;">
+              <div style="margin-bottom:8px;font-size:13px;color:#475569">Цвет изделия</div>
+              <select name="color_id" id="color_id" style="width:100%">
+                <option value="">— Выберите цвет —</option>
+                <?php foreach ($colors as $c): ?>
+                  <option value="<?php echo esc_attr($c->id); ?>"><?php echo esc_html($c->name); ?></option>
+                <?php endforeach; ?>
+              </select>
+              <div id="color_hint" style="font-size:12px;color:#64748b;margin-top:4px"></div>
+            </div>
+
+            <div style="flex:1; min-width:150px;">
+              <div style="margin-bottom:8px;font-size:13px;color:#475569">Количество *</div>
+              <input name="qty" placeholder="10" required style="width:100%">
+            </div>
+          </div>
+
+          <div class="sew-row" style="margin-top:15px; flex-wrap:wrap; align-items:center;">
+            <div style="flex:2; min-width:300px;">
+              <div style="margin-bottom:8px;font-size:13px;color:#475569">Примечание</div>
+              <input name="notes" placeholder="Заказ для клиента..." style="width:100%">
+            </div>
+
+            <div style="flex:1; min-width:200px;">
+              <label style="display:flex; align-items:center; gap:8px; padding:10px; background:#fff; border-radius:8px; border:1px solid #e2e8f0;">
+                <input type="checkbox" name="start_cutting" value="1">
+                <span>Начать раскрой сразу</span>
+              </label>
+              <div style="font-size:12px;color:#64748b;margin-top:4px">При этом материалы будут списаны со склада</div>
+            </div>
+
+            <div style="flex:0;">
+              <button type="submit" class="sew-btn sew-btn-success" style="min-width:140px">Создать заказ</button>
+            </div>
+          </div>
+
+          <div id="production_calc" style="margin-top:20px; display:none;">
+            <div style="padding:15px; background:#f8fafc; border-radius:8px; border:1px solid #e2e8f0;">
+              <div style="font-weight:800;margin-bottom:10px">📊 BOM:</div>
+              <div id="calc_content"></div>
+            </div>
+          </div>
+        </form>
+      </div>
+
+      <div id="sew-prod-notices"></div>
+
+      <div id="sew-prod-table">
+        <?php echo self::render_production_table($orders); ?>
+      </div>
+    </div>
+
+    <script>
+      (function(){
+        const ajaxUrl = '<?php echo esc_js(admin_url('admin-ajax.php')); ?>';
+        const nonceChange = '<?php echo esc_js($nonce_change); ?>';
+
+        function showNotice(type, text){
+          const wrap = document.getElementById('sew-prod-notices');
+          if (!wrap) return;
+          wrap.innerHTML =
+            '<div class="notice notice-' + (type==='ok'?'success':'error') + '"><p>' + escapeHtml(text) + '</p></div>';
+          window.scrollTo({top: 0, behavior: 'smooth'});
+        }
+
+        function escapeHtml(s){
+          return String(s).replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));
+        }
+
+        function bindButtons(){
+          document.querySelectorAll('[data-sew-action="change-status"]').forEach(btn=>{
+            btn.addEventListener('click', function(e){
+              e.preventDefault();
+              const orderId = this.getAttribute('data-order-id');
+              const newStatus = this.getAttribute('data-new-status');
+              const msg = this.getAttribute('data-confirm') || 'Изменить статус?';
+              if (!confirm(msg)) return;
+
+              const oldText = this.textContent;
+              this.textContent = '...';
+              this.disabled = true;
+
+              const form = new FormData();
+              form.append('action','sew_change_production_status');
+              form.append('order_id', orderId);
+              form.append('new_status', newStatus);
+              form.append('_wpnonce', nonceChange);
+
+              fetch(ajaxUrl, {method:'POST', body: form, credentials:'same-origin'})
+                .then(r => r.json())
+                .then(data => {
+                  if (!data || !data.success) {
+                    showNotice('err', (data && data.data && data.data.message) ? data.data.message : 'Ошибка');
+                  } else {
+                    showNotice('ok', data.data.message || 'Готово');
+                    if (data.data.table_html) {
+                      const box = document.getElementById('sew-prod-table');
+                      if (box) box.innerHTML = data.data.table_html;
+                      bindButtons();
+                      bindDetails();
+                    }
+                  }
+                })
+                .catch(()=> showNotice('err', 'Ошибка запроса'))
+                .finally(()=>{
+                  this.textContent = oldText;
+                  this.disabled = false;
+                });
+            });
+          });
+        }
+
+        function bindDetails(){
+          document.querySelectorAll('[data-sew-action="toggle-details"]').forEach(a=>{
+            a.addEventListener('click', function(e){
+              e.preventDefault();
+              const id = this.getAttribute('data-order-id');
+              const el = document.getElementById('order_details_'+id);
+              if (!el) return;
+              el.style.display = (el.style.display === 'none' || !el.style.display) ? 'block' : 'none';
+            });
+          });
+        }
+
+        // product -> check colors + BOM
+        const productSel = document.getElementById('product_id');
+        const colorSel = document.getElementById('color_id');
+        const colorHint = document.getElementById('color_hint');
+        const calcDiv = document.getElementById('production_calc');
+        const calcContent = document.getElementById('calc_content');
+
+        if (productSel) {
+          productSel.addEventListener('change', function(){
+            const productId = this.value;
+            if (!productId) {
+              if (colorSel) colorSel.required = false;
+              if (colorHint) colorHint.textContent = '';
+              if (calcDiv) calcDiv.style.display = 'none';
+              return;
+            }
+
+            fetch(ajaxUrl + '?action=check_product_colors&product_id=' + encodeURIComponent(productId), {credentials:'same-origin'})
+              .then(r => r.json())
+              .then(data => {
+                if (!data) return;
+                if (data.has_colored_materials) {
+                  if (colorSel) colorSel.required = true;
+                  if (colorHint) colorHint.innerHTML = '<span style="color:#ef4444">⚠ Обязательно</span> — в BOM есть материалы с цветом';
+                } else {
+                  if (colorSel) colorSel.required = false;
+                  if (colorHint) colorHint.textContent = 'Опционально — в BOM нет материалов с цветом';
+                }
+
+                if (data.bom && data.bom.length) {
+                  let html = '<ul style="margin:8px 0 0 20px">';
+                  data.bom.forEach(it => {
+                    html += '<li>' + escapeHtml(it.material_name) + ': ' + escapeHtml(it.qty_per_unit) + ' ' + escapeHtml(it.unit);
+                    if (parseInt(it.has_color,10) === 1) html += ' <span style="color:#3b82f6">(требует цвета)</span>';
+                    html += '</li>';
+                  });
+                  html += '</ul>';
+                  if (calcContent) calcContent.innerHTML = html;
+                  if (calcDiv) calcDiv.style.display = 'block';
+                } else {
+                  if (calcDiv) calcDiv.style.display = 'none';
+                }
+              });
+          });
+        }
+
+        bindButtons();
+        bindDetails();
+      })();
+    </script>
+    <?php
+  }
+
+  /* =========================
+   * RENDER: production table
+   * ========================= */
+  private static function render_production_table($orders) {
+    $status_names  = self::production_status_names();
+    $status_colors = self::production_status_colors();
+    $flow          = self::production_status_flow();
+
+    ob_start(); ?>
+      <div class="sew-card">
+        <div class="sew-card-title">Производственные заказы</div>
+
+        <?php if (empty($orders)): ?>
+          <div class="sew-muted" style="text-align:center;padding:40px">Пока нет заказов.</div>
+        <?php else: ?>
+          <table class="sew-table">
+            <thead>
+              <tr>
+                <th>№ заказа</th><th>Изделие</th><th>Цвет</th><th>Кол-во</th><th>Статус</th><th>Дата</th><th style="width:240px">Действия</th>
+              </tr>
+            </thead>
+            <tbody>
+              <?php foreach ($orders as $order):
+                $available = $flow[$order->status] ?? [];
+
+                // безопасность: "Отменить" только из draft
+                if ($order->status !== 'draft') {
+                  $available = array_values(array_filter($available, fn($a)=>$a!=='cancelled'));
+                }
+
+                $confirmText = [
+                  'cutting'   => 'Начать раскрой? Материалы будут списаны со склада.',
+                  'sewing'    => 'Перевести в производство?',
+                  'packing'   => 'Перевести на упаковку?',
+                  'completed' => 'Завершить? Изделия будут добавлены на склад ГП.',
+                  'cancelled' => 'Отменить заказ? Действие нельзя отменить.',
+                ];
+                $buttonLabel = [
+                  'cutting'=>'Раскрой',
+                  'sewing'=>'В производстве',
+                  'packing'=>'На упаковку',
+                  'completed'=>'Готово',
+                  'cancelled'=>'Отменить',
+                ];
+
+                $btnClass = [
+                  'cutting'=>'sew-btn-warning',
+                  'sewing'=>'',
+                  'packing'=>'',
+                  'completed'=>'sew-btn-success',
+                  'cancelled'=>'sew-btn-danger',
+                ];
+
+                $bom_items = self::get_bom($order->product_id);
+              ?>
+                <tr>
+                  <td>
+                    <strong><?php echo esc_html($order->order_number); ?></strong>
+                    <?php if ($order->notes): ?><br><small style="color:#64748b"><?php echo esc_html($order->notes); ?></small><?php endif; ?>
+                  </td>
+                  <td>
+                    <strong><?php echo esc_html($order->product_name); ?></strong><br>
+                    <small style="color:#64748b"><?php echo esc_html($order->sku); ?></small>
+                  </td>
+                  <td>
+                    <?php if (!empty($order->color_name)): ?>
+                      <?php echo esc_html($order->color_name); ?>
+                    <?php else: ?>
+                      <span class="sew-badge sew-badge-secondary">Без цвета</span>
+                    <?php endif; ?>
+                  </td>
+                  <td><?php echo esc_html(number_format((float)$order->qty,2,'.',' ')); ?> шт</td>
+                  <td>
+                    <span class="sew-badge" style="background:<?php echo esc_attr($status_colors[$order->status] ?? '#94a3b8'); ?>">
+                      <?php echo esc_html($status_names[$order->status] ?? $order->status); ?>
+                    </span>
+                  </td>
+                  <td><?php echo esc_html($order->created_at); ?></td>
+                  <td>
+                    <?php foreach ($available as $action): ?>
+                      <button
+                        class="sew-btn sew-btn-small <?php echo esc_attr($btnClass[$action] ?? ''); ?>"
+                        data-sew-action="change-status"
+                        data-order-id="<?php echo esc_attr((int)$order->id); ?>"
+                        data-new-status="<?php echo esc_attr($action); ?>"
+                        data-confirm="<?php echo esc_attr($confirmText[$action] ?? 'Изменить статус?'); ?>"
+                        style="margin-bottom:5px"
+                      ><?php echo esc_html($buttonLabel[$action] ?? $action); ?></button>
+                    <?php endforeach; ?>
+
+                    <a href="#" class="sew-btn sew-btn-small" style="background:#64748b;margin-bottom:5px"
+                       data-sew-action="toggle-details" data-order-id="<?php echo esc_attr((int)$order->id); ?>">Детали</a>
+
+                    <div id="order_details_<?php echo (int)$order->id; ?>" style="display:none;margin-top:10px;padding:10px;background:#f8fafc;border-radius:6px;">
+                      <div style="font-weight:800;margin-bottom:8px;">📋 Материалы для заказа:</div>
+                      <?php if (empty($bom_items)): ?>
+                        <div style="color:#64748b;font-size:13px;">Нет данных BOM</div>
+                      <?php else: ?>
+                        <ul style="margin:0;padding-left:20px;font-size:13px;">
+                          <?php foreach ($bom_items as $item):
+                            $total_qty = (float)$item->qty_per_unit * (float)$order->qty;
+                            $material_color_id = ((int)$item->has_color===1) ? (int)$order->color_id : null;
+                            $balance = self::balance((int)$item->material_id, $material_color_id);
+                            $has_enough = $balance >= $total_qty;
+                          ?>
+                            <li>
+                              <?php echo esc_html($item->material_name); ?>:
+                              <?php echo esc_html(number_format($total_qty,3,'.',' ')); ?> <?php echo esc_html($item->unit); ?>
+                              <?php if ((int)$item->has_color===1 && !empty($order->color_name)): ?>
+                                <span class="sew-badge sew-badge-info" style="font-size:10px;padding:2px 6px;">цвет: <?php echo esc_html($order->color_name); ?></span>
+                              <?php endif; ?>
+                              <span class="sew-badge <?php echo $has_enough ? 'sew-badge-success' : 'sew-badge-danger'; ?>" style="font-size:10px;padding:2px 6px;">
+                                на складе: <?php echo esc_html(number_format($balance,3,'.',' ')); ?>
+                              </span>
+                            </li>
+                          <?php endforeach; ?>
+                        </ul>
+                      <?php endif; ?>
+                    </div>
+                  </td>
+                </tr>
+              <?php endforeach; ?>
+            </tbody>
+          </table>
+        <?php endif; ?>
+      </div>
+    <?php
+    return ob_get_clean();
+  }
+
+  /* =========================
+   * AJAX: check_product_colors
+   * ========================= */
+  public static function ajax_check_product_colors() {
+    $product_id = (int)($_GET['product_id'] ?? 0);
+    if ($product_id <= 0) wp_send_json_error(['message'=>'Invalid product ID'], 400);
+
+    global $wpdb;
+
+    $has_colored = (int)$wpdb->get_var($wpdb->prepare("
+      SELECT COUNT(*)
+      FROM {$wpdb->prefix}sew_bom b
+      JOIN {$wpdb->prefix}sew_materials m ON m.id=b.material_id
+      WHERE b.product_id=%d AND m.has_color=1
+    ", $product_id));
+
+    $bom = $wpdb->get_results($wpdb->prepare("
+      SELECT b.qty_per_unit, m.name AS material_name, m.unit, m.has_color
+      FROM {$wpdb->prefix}sew_bom b
+      JOIN {$wpdb->prefix}sew_materials m ON m.id=b.material_id
+      WHERE b.product_id=%d
+      ORDER BY m.name ASC
+    ", $product_id), ARRAY_A);
+
+    wp_send_json([
+      'has_colored_materials' => $has_colored > 0,
+      'bom' => $bom
+    ]);
+  }
+
+  /* =========================
+   * AJAX: change production status (FIXED)
+   * ========================= */
+  public static function ajax_change_production_status() {
+    self::must_cap(self::CAP_MANAGER);
+
+    check_ajax_referer('sew_prod_change_status');
+
+    $order_id   = (int)($_POST['order_id'] ?? 0);
+    $new_status = sanitize_text_field($_POST['new_status'] ?? '');
+
+    if ($order_id<=0) wp_send_json_error(['message'=>'Некорректный заказ'], 400);
+
+    $flow = self::production_status_flow();
+    $names = self::production_status_names();
+
+    global $wpdb;
+    $prod_tbl = $wpdb->prefix.'sew_production';
+    $fg_tbl   = $wpdb->prefix.'sew_fg_stock';
+
+    $order = $wpdb->get_row($wpdb->prepare("SELECT * FROM $prod_tbl WHERE id=%d", $order_id));
+    if (!$order) wp_send_json_error(['message'=>'Заказ не найден'], 404);
+
+    // Разрешён ли переход
+    $allowed = $flow[$order->status] ?? [];
+    if ($order->status !== 'draft') {
+      $allowed = array_values(array_filter($allowed, fn($a)=>$a!=='cancelled'));
+    }
+    if (!in_array($new_status, $allowed, true)) {
+      wp_send_json_error(['message'=>'Недопустимый переход статуса'], 400);
+    }
+
+    // Если в cutting — при переходе в cutting списываем материалы (один раз)
+    if ($new_status === 'cutting' && $order->status !== 'cutting') {
+      $consumed = self::consume_materials_for_production((int)$order->id, (int)$order->product_id, $order->color_id, (float)$order->qty);
+      if (!$consumed['success']) {
+        wp_send_json_error(['message'=>"Нельзя начать раскрой: ".$consumed['message']], 400);
+      }
+    }
+
+    // Жёсткая защита: нельзя перейти cutting -> sewing если материалы не списаны
+    if ($order->status === 'cutting' && $new_status === 'sewing') {
+      $moves_tbl = $wpdb->prefix.'sew_stock_moves';
+      $materials_consumed = (int)$wpdb->get_var($wpdb->prepare(
+        "SELECT COUNT(*) FROM $moves_tbl WHERE note=%s",
+        "Производство заказа #{$order_id}"
+      ));
+      if ($materials_consumed === 0) {
+        wp_send_json_error(['message'=>'Нельзя перейти в производство: материалы не списаны'], 400);
+      }
+    }
+
+    // При completed добавляем на склад ГП (один раз)
+    if ($new_status === 'completed' && $order->status !== 'completed') {
+      $user_id = get_current_user_id();
+      $wpdb->insert($fg_tbl, [
+        'product_id' => (int)$order->product_id,
+        'color_id'   => $order->color_id ? (int)$order->color_id : null,
+        'move_type'  => 'production',
+        'qty'        => (float)$order->qty,
+        'reference'  => (string)$order->order_number,
+        'notes'      => 'Производство',
+        'user_id'    => $user_id,
+        'created_at' => current_time('mysql'),
+      ]);
+      self::log_action('complete_production', [
+        'order_id'=>$order_id,'order_number'=>$order->order_number,'product_id'=>$order->product_id,'qty'=>$order->qty
+      ]);
+    }
+
+    // Обновляем статус
+    $wpdb->update($prod_tbl, ['status'=>$new_status], ['id'=>$order_id]);
+    self::log_action('change_production_status', ['order_id'=>$order_id,'old_status'=>$order->status,'new_status'=>$new_status]);
+
+    // Возвращаем обновлённую таблицу
+    $orders = $wpdb->get_results("
+      SELECT p.*, pr.name AS product_name, pr.sku, c.name AS color_name
+      FROM $prod_tbl p
+      LEFT JOIN {$wpdb->prefix}sew_products pr ON pr.id=p.product_id
+      LEFT JOIN {$wpdb->prefix}sew_colors c ON c.id=p.color_id
+      ORDER BY p.created_at DESC
+      LIMIT 100
+    ");
+
+    wp_send_json_success([
+      'message' => "Статус изменён на «".($names[$new_status] ?? $new_status)."».",
+      'table_html' => self::render_production_table($orders),
+    ]);
+  }
+
+  /* =========================
+   * AJAX: get production table (optional)
+   * ========================= */
+  public static function ajax_get_production_table() {
+    self::must_cap(self::CAP_MANAGER);
+
+    global $wpdb;
+    $prod_tbl = $wpdb->prefix.'sew_production';
+
+    $orders = $wpdb->get_results("
+      SELECT p.*, pr.name AS product_name, pr.sku, c.name AS color_name
+      FROM $prod_tbl p
+      LEFT JOIN {$wpdb->prefix}sew_products pr ON pr.id=p.product_id
+      LEFT JOIN {$wpdb->prefix}sew_colors c ON c.id=p.color_id
+      ORDER BY p.created_at DESC
+      LIMIT 100
+    ");
+
+    wp_send_json_success(['table_html'=>self::render_production_table($orders)]);
+  }
+
+  /* =========================
+   * PAGE: FG STOCK
+   * ========================= */
+  public static function page_fg_stock() {
+    self::must_cap(self::CAP_VIEWER);
+    self::styles();
+    global $wpdb;
+
+    $products = self::get_products();
+    $colors   = self::get_colors();
+    $fg_tbl   = $wpdb->prefix.'sew_fg_stock';
+
+    $balances = [];
+
+    foreach ($products as $product) {
+      $b0 = self::fg_balance((int)$product->id, null);
+      if ($b0 != 0 || !empty($_GET['show_zero'])) {
+        $balances[] = ['product_id'=>$product->id,'product_name'=>$product->name,'product_sku'=>$product->sku,'color_id'=>null,'color_name'=>'','balance'=>$b0];
+      }
+      foreach ($colors as $color) {
+        $b = self::fg_balance((int)$product->id, (int)$color->id);
+        if ($b != 0 || !empty($_GET['show_zero'])) {
+          $balances[] = ['product_id'=>$product->id,'product_name'=>$product->name,'product_sku'=>$product->sku,'color_id'=>$color->id,'color_name'=>$color->name,'balance'=>$b];
+        }
+      }
+    }
+
+    $moves = $wpdb->get_results("
+      SELECT f.*, p.name AS product_name, p.sku, c.name AS color_name, u.user_login AS user_name
+      FROM $fg_tbl f
+      LEFT JOIN {$wpdb->prefix}sew_products p ON p.id=f.product_id
+      LEFT JOIN {$wpdb->prefix}sew_colors c ON c.id=f.color_id
+      LEFT JOIN {$wpdb->prefix}users u ON u.id=f.user_id
+      ORDER BY f.created_at DESC
+      LIMIT 50
+    ");
+
+    $move_type_names = ['production'=>'Производство','sale'=>'Продажа','adjustment'=>'Корректировка'];
+    $move_type_colors= ['production'=>'#10b981','sale'=>'#3b82f6','adjustment'=>'#f59e0b'];
+    ?>
+    <div class="wrap sew-wrap">
+      <div class="sew-header">
+        <h1>📦 Склад готовой продукции</h1>
+        <div class="sew-muted">Остатки и движения готовых изделий</div>
+      </div>
+
+      <div class="sew-card">
+        <div class="sew-card-title">Остатки</div>
+        <?php if (empty($balances)): ?>
+          <div class="sew-muted" style="text-align:center;padding:30px">
+            Нет остатков.
+            <?php if (empty($_GET['show_zero'])): ?>
+              <a href="<?php echo esc_url(add_query_arg('show_zero','1')); ?>">Показать нулевые</a>
+            <?php endif; ?>
+          </div>
+        <?php else: ?>
+          <table class="sew-table">
+            <thead><tr><th>Изделие</th><th>SKU</th><th>Цвет</th><th>Остаток</th><th>Ед.</th></tr></thead>
+            <tbody>
+              <?php foreach ($balances as $it): ?>
+                <tr>
+                  <td><strong><?php echo esc_html($it['product_name']); ?></strong></td>
+                  <td><code><?php echo esc_html($it['product_sku']); ?></code></td>
+                  <td><?php echo $it['color_name'] ? esc_html($it['color_name']) : '<span class="sew-badge sew-badge-secondary">Без цвета</span>'; ?></td>
+                  <td><span style="font-weight:800;font-size:16px;"><?php echo esc_html(number_format((float)$it['balance'],2,'.',' ')); ?></span></td>
+                  <td>шт</td>
+                </tr>
+              <?php endforeach; ?>
+            </tbody>
+          </table>
+
+          <div style="margin-top:15px;display:flex;justify-content:space-between;align-items:center">
+            <div class="sew-muted">Показано <?php echo (int)count($balances); ?> позиций</div>
+            <div>
+              <?php if (!empty($_GET['show_zero'])): ?>
+                <a href="<?php echo esc_url(remove_query_arg('show_zero')); ?>" class="sew-btn sew-btn-small">Скрыть нулевые</a>
+              <?php else: ?>
+                <a href="<?php echo esc_url(add_query_arg('show_zero','1')); ?>" class="sew-btn sew-btn-small">Показать нулевые</a>
+              <?php endif; ?>
+            </div>
+          </div>
+        <?php endif; ?>
+      </div>
+
+      <div class="sew-card">
+        <div class="sew-card-title">Последние движения (50)</div>
+        <?php if (empty($moves)): ?>
+          <div class="sew-muted" style="text-align:center;padding:30px">Нет движений.</div>
+        <?php else: ?>
+          <table class="sew-table">
+            <thead><tr><th>Дата</th><th>Тип</th><th>Изделие</th><th>Цвет</th><th>Кол-во</th><th>Примечание</th><th>Пользователь</th></tr></thead>
+            <tbody>
+              <?php foreach ($moves as $m): ?>
+                <tr>
+                  <td><?php echo esc_html($m->created_at); ?></td>
+                  <td>
+                    <span class="sew-badge" style="background:<?php echo esc_attr($move_type_colors[$m->move_type] ?? '#94a3b8'); ?>">
+                      <?php echo esc_html($move_type_names[$m->move_type] ?? $m->move_type); ?>
+                    </span>
+                    <?php if ($m->reference): ?><br><small style="color:#64748b"><?php echo esc_html($m->reference); ?></small><?php endif; ?>
+                  </td>
+                  <td><strong><?php echo esc_html($m->product_name); ?></strong><br><small style="color:#64748b"><?php echo esc_html($m->sku); ?></small></td>
+                  <td><?php echo $m->color_name ? esc_html($m->color_name) : '<span class="sew-badge sew-badge-secondary">Без цвета</span>'; ?></td>
+                  <td>
+                    <span style="font-weight:800;">
+                      <?php echo $m->move_type==='production' ? '+' : '-'; ?>
+                      <?php echo esc_html(number_format((float)$m->qty,2,'.',' ')); ?>
+                    </span>
+                  </td>
+                  <td><?php echo esc_html($m->notes ?: ''); ?></td>
+                  <td><?php echo esc_html($m->user_name ?: ''); ?></td>
+                </tr>
+              <?php endforeach; ?>
+            </tbody>
+          </table>
+        <?php endif; ?>
+      </div>
+    </div>
+    <?php
+  }
+
+  /* =========================
+   * PAGE: LEDGER
+   * ========================= */
+  public static function page_ledger() {
+    self::must_cap(self::CAP_VIEWER);
+    self::styles();
+    global $wpdb;
+
+    $materials = $wpdb->prefix.'sew_materials';
+    $moves     = $wpdb->prefix.'sew_stock_moves';
+    $colors    = $wpdb->prefix.'sew_colors';
+
+    $current_page = max(1, isset($_GET['paged']) ? (int)$_GET['paged'] : 1);
+    $offset = ($current_page - 1) * self::PER_PAGE;
+
+    $total = (int)$wpdb->get_var("SELECT COUNT(*) FROM $moves");
+    $total_pages = max(1, (int)ceil($total / self::PER_PAGE));
+
+    $rows = $wpdb->get_results($wpdb->prepare("
+      SELECT mv.id, mv.created_at, mv.move_type, mv.qty, mv.price, mv.note,
+             m.name AS material_name, m.unit,
+             COALESCE(c.name,'') AS color_name
+      FROM $moves mv
+      LEFT JOIN $materials m ON m.id=mv.material_id
+      LEFT JOIN $colors c ON c.id=mv.color_id
+      ORDER BY mv.id DESC
+      LIMIT %d OFFSET %d
+    ", self::PER_PAGE, $offset));
+
+    $export_url = wp_nonce_url(add_query_arg(['export'=>'1']), 'sew_export_ledger');
+    ?>
+    <div class="wrap sew-wrap">
+      <div class="sew-header">
+        <h1>📖 Журнал движений сырья</h1>
+        <div class="sew-muted">Страница <?php echo (int)$current_page; ?> из <?php echo (int)$total_pages; ?> (всего: <?php echo (int)$total; ?>)</div>
+      </div>
+
+      <div class="sew-card" style="display:flex;justify-content:space-between;align-items:center">
+        <div class="sew-card-title">Операции</div>
+        <?php if ($total>0 && current_user_can(self::CAP_MANAGER)): ?>
+          <a href="<?php echo esc_url($export_url); ?>" class="sew-btn sew-btn-success">📥 Экспорт в CSV</a>
+        <?php endif; ?>
+      </div>
+
+      <div class="sew-card">
+        <?php if (!$rows): ?>
+          <div class="sew-muted" style="text-align:center;padding:40px">Движений пока нет.</div>
+        <?php else: ?>
+          <table class="sew-table">
+            <thead><tr>
+              <th>ID</th><th>Дата</th><th>Сырьё</th><th>Цвет</th><th>Тип</th><th>Кол-во</th><th>Ед.</th><th>Цена</th><th>Примечание</th>
+            </tr></thead>
+            <tbody>
+              <?php foreach ($rows as $r):
+                $is_in = ($r->move_type==='in');
+                $cls = $is_in ? 'sew-badge-success' : 'sew-badge-warning';
+                $txt = $is_in ? 'Приход' : 'Списание';
+                $cname = ($r->color_name!=='') ? $r->color_name : '—';
+                $sum = ($r->price!==null) ? (float)$r->price * (float)$r->qty : null;
+              ?>
+                <tr>
+                  <td><?php echo esc_html($r->id); ?></td>
+                  <td><?php echo esc_html($r->created_at); ?></td>
+                  <td><strong><?php echo esc_html($r->material_name); ?></strong></td>
+                  <td><?php echo esc_html($cname); ?></td>
+                  <td><span class="sew-badge <?php echo esc_attr($cls); ?>"><?php echo esc_html($txt); ?></span></td>
+                  <td><?php echo esc_html(number_format((float)$r->qty,3,'.',' ')); ?></td>
+                  <td><?php echo esc_html($r->unit); ?></td>
+                  <td>
+                    <?php if ($r->price!==null): ?>
+                      <?php echo esc_html(number_format((float)$r->price,2,'.',' ')); ?> ₽
+                      <?php if ($sum!==null): ?><br><small style="color:#64748b">Итого: <?php echo esc_html(number_format($sum,2,'.',' ')); ?> ₽</small><?php endif; ?>
+                    <?php else: ?>—<?php endif; ?>
+                  </td>
+                  <td><?php echo esc_html($r->note ?: ''); ?></td>
+                </tr>
+              <?php endforeach; ?>
+            </tbody>
+          </table>
+        <?php endif; ?>
+
+        <?php if ($total_pages>1): ?>
+          <div class="sew-pagination">
+            <?php
+              echo paginate_links([
+                'base' => add_query_arg('paged','%#%'),
+                'format' => '',
+                'prev_text' => '&laquo;',
+                'next_text' => '&raquo;',
+                'total' => $total_pages,
+                'current' => $current_page,
+                'show_all' => false,
+                'end_size' => 1,
+                'mid_size' => 2
+              ]);
+            ?>
+          </div>
+        <?php endif; ?>
+      </div>
+    </div>
+    <?php
+  }
+}
+
+
+SewERP::init();
+
